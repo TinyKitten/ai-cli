@@ -7,6 +7,7 @@ This crate follows the standard Cargo layout. Runtime entry lives in `src/main.r
 - `OPENAI_API_KEY=sk-your-key cargo run` — compiles and launches the streaming chat CLI.
 - `cargo build --release` — produces an optimized binary in `target/release/` for packaging.
 - `cargo fmt && cargo clippy -- -D warnings` — formats sources and enforces lint cleanliness before review.
+- `cargo check` — runs a fast type check; execute it before tests when iterating locally.
 - `cargo test` — executes the unit and integration suites once they exist; run before every push.
 
 ## Coding Style & Naming Conventions
@@ -25,7 +26,7 @@ The CLI requires `OPENAI_API_KEY`; use a `.env` file for local runs but never co
 When replying through the Codex CLI, respond in Japanese by default. If translating specific log excerpts or review comments would be misleading, keep the original English alongside the Japanese explanation.
 
 ## Testing Expectations for Generated Code
-Whenever Codex produces new runtime logic, add or update unit tests as needed to cover the behavior. If time or context prevents writing tests, call that out explicitly so reviewers understand the remaining risk.
+Whenever Codex produces new runtime logic, add or update unit tests as needed to cover the behavior. If time or context prevents writing tests, call that out explicitly so reviewers understand the remaining risk. Always run `cargo fmt`, `cargo check`, and `cargo test` before returning results.
 
 ## Documentation Hygiene
 After Codex makes changes, review whether `README.md` or `AGENTS.md` needs updates to reflect new behavior. If they do, revise them in the same change set so guidance stays accurate.

@@ -68,27 +68,37 @@ fn main() -> Result<()> {
 
     println!("Interactive OpenAI chat. Type /exit or /quit to stop.\n");
     println!("Commands: /new (start chat) /chats (switch) /mcp (manage MCP) /exit (quit)\n");
-    if let Some(notice) = mcp_notice {
-        match notice {
-            McpNotice::MissingConfig(path) => {
-                println!(
-                    "MCP configuration not found at {}. MCP features are disabled.",
-                    path.display()
-                );
-            }
-            McpNotice::ParseError(path, err) => {
-                println!(
-                    "Failed to parse MCP configuration at {}: {}. MCP features are disabled until fixed.",
-                    path.display(),
-                    err
-                );
-            }
-            McpNotice::IoError(path, err) => {
-                println!(
-                    "Failed to load MCP configuration at {}: {}. MCP features are disabled.",
-                    path.display(),
-                    err
-                );
+    match mcp_notice {
+        Some(McpNotice::MissingConfig(path)) => {
+            println!(
+                "MCP configuration not found at {}. MCP features are disabled.",
+                path.display()
+            );
+        }
+        Some(McpNotice::ParseError(path, err)) => {
+            println!(
+                "Failed to parse MCP configuration at {}: {}. MCP features are disabled until fixed.",
+                path.display(),
+                err
+            );
+        }
+        Some(McpNotice::IoError(path, err)) => {
+            println!(
+                "Failed to load MCP configuration at {}: {}. MCP features are disabled.",
+                path.display(),
+                err
+            );
+        }
+        None => {
+            if mcp_manager.is_configured() {
+                for name in mcp_manager.server_names() {
+                    match mcp_manager.connect(&name) {
+                        Ok(()) => println!("Connected to MCP server '{name}'."),
+                        Err(err) => {
+                            eprintln!("Failed to connect to MCP server '{name}' on startup: {err}");
+                        }
+                    }
+                }
             }
         }
     }

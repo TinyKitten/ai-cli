@@ -70,6 +70,12 @@ impl McpManager {
         !self.servers.is_empty()
     }
 
+    pub fn server_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.servers.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     pub fn list_status(&self) -> Vec<McpStatus<'_>> {
         let mut names: Vec<_> = self.servers.keys().collect();
         names.sort();
@@ -105,6 +111,8 @@ impl McpManager {
             .spawn()
             .with_context(|| format!("failed to start MCP server '{name}'"))?;
 
+        // Ensure MCP stdout starts on a new line so it does not collide with the CLI prompt.
+        println!();
         self.running.insert(name.to_string(), McpProcess { child });
         Ok(())
     }

@@ -40,4 +40,4 @@ If you have remote MCP servers available, define them in `~/.tkai/mcp.json`:
 }
 ```
 
-The CLI reads this file at startup. Missing or malformed configuration disables MCP features and prints a notice. While running, use `/mcp list`, `/mcp connect <name>`, and `/mcp disconnect <name>` to control servers.
+The CLI reads this file at startup and attempts to launch every configured MCP server automatically. Missing or malformed configuration disables MCP features and prints a notice. While running, use `/mcp list`, `/mcp connect <name>`, and `/mcp disconnect <name>` to control servers.
