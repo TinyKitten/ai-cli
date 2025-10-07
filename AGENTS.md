@@ -26,7 +26,7 @@ The CLI requires `OPENAI_API_KEY`; use a `.env` file for local runs but never co
 When replying through the Codex CLI, respond in Japanese by default. If translating specific log excerpts or review comments would be misleading, keep the original English alongside the Japanese explanation.
 
 ## Testing Expectations for Generated Code
-Whenever Codex produces new runtime logic, add or update unit tests as needed to cover the behavior. If time or context prevents writing tests, call that out explicitly so reviewers understand the remaining risk. Always run `cargo fmt`, `cargo check`, and `cargo test` before returning results.
+Whenever Codex produces new runtime logic, add or expand unit tests as needed to cover the behavior—assume new code should ship with matching tests unless the user says otherwise. If time or context prevents writing tests, call that out explicitly so reviewers understand the remaining risk. Always run `cargo fmt`, `cargo check`, and `cargo test` before returning results.
 
 ## Documentation Hygiene
 After Codex makes changes, review whether `README.md` or `AGENTS.md` needs updates to reflect new behavior. If they do, revise them in the same change set so guidance stays accurate.
