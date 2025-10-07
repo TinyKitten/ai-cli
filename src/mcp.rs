@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -32,6 +34,8 @@ pub struct McpManager {
 
 struct McpProcess {
     child: Child,
+    stdout_handle: Option<thread::JoinHandle<()>>,
+    stderr_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl McpManager {
@@ -105,15 +109,29 @@ impl McpManager {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
-        let child = command
+        let mut child = command
             .spawn()
             .with_context(|| format!("failed to start MCP server '{name}'"))?;
 
-        // Ensure MCP stdout starts on a new line so it does not collide with the CLI prompt.
-        println!();
-        self.running.insert(name.to_string(), McpProcess { child });
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|stdout| spawn_stream_forwarder(stdout));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|stderr| spawn_stream_forwarder(stderr));
+
+        self.running.insert(
+            name.to_string(),
+            McpProcess {
+                child,
+                stdout_handle,
+                stderr_handle,
+            },
+        );
         Ok(())
     }
 
@@ -129,6 +147,12 @@ impl McpManager {
             Err(err) => Err(err).context("failed to terminate MCP server"),
         };
         let _ = process.child.wait();
+        if let Some(handle) = process.stdout_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = process.stderr_handle.take() {
+            let _ = handle.join();
+        }
         kill_result
     }
 }
@@ -140,6 +164,12 @@ impl Drop for McpManager {
                 eprintln!("Failed to terminate MCP server '{name}': {err}");
             }
             let _ = process.child.wait();
+            if let Some(handle) = process.stdout_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = process.stderr_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -161,6 +191,29 @@ fn home_dir() -> PathBuf {
         return PathBuf::from(profile);
     }
     PathBuf::from(".")
+}
+
+fn spawn_stream_forwarder<R>(stream: R) -> thread::JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buffer = String::new();
+        while let Ok(bytes) = reader.read_line(&mut buffer) {
+            if bytes == 0 {
+                break;
+            }
+            if buffer.is_empty() {
+                continue;
+            }
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\n");
+            let _ = stdout.write_all(buffer.as_bytes());
+            let _ = stdout.flush();
+            buffer.clear();
+        }
+    })
 }
 
 #[cfg(test)]
