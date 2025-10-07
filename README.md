@@ -35,12 +35,9 @@ If you have remote MCP servers available, define them in `~/.tkai/mcp.json`:
     "context7": {
       "command": "npx",
       "args": ["-y", "@upstash/context7-mcp", "--api-key", "YOUR_API_KEY"]
-    },
-    "figma": {
-      "url": "http://127.0.0.1:3845/mcp"
     }
   }
 }
 ```
 
-The CLI reads this file at startup and attempts to launch every configured MCP server automatically. Command/args entries spawn local binaries, while `url` entries connect to remote SSE MCP endpoints. Missing or malformed configuration disables MCP features and prints a notice. While running, use `/mcp list`, `/mcp connect <name>`, and `/mcp disconnect <name>` to control servers.
+The CLI reads this file at startup and attempts to launch every configured MCP server automatically. Missing or malformed configuration disables MCP features and prints a notice. While running, use `/mcp list`, `/mcp connect <name>`, and `/mcp disconnect <name>` to control servers.
