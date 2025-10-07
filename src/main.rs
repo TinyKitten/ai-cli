@@ -1,15 +1,18 @@
 mod mcp;
 mod openai;
 
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, Write};
 
-use crate::mcp::{McpManager, McpNotice};
+use crate::mcp::{ListToolsResult, McpManager, McpNotice, ToolCallResult, ToolDefinition};
 use crate::openai::{ChatClient, ChatMessage};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use dialoguer::Select;
 use dotenvy::dotenv;
 use nanoid::nanoid;
+use serde::Deserialize;
+use serde_json::{self, Map, Value, json};
 
 struct ChatSession {
     id: String,
@@ -93,7 +96,29 @@ fn main() -> Result<()> {
             if mcp_manager.is_configured() {
                 for name in mcp_manager.server_names() {
                     match mcp_manager.connect(&name) {
-                        Ok(()) => println!("Connected to MCP server '{name}'."),
+                        Ok(snapshot) => {
+                            let display_name = snapshot
+                                .server_info
+                                .as_ref()
+                                .map(|info| info.title.as_deref().unwrap_or(&info.name))
+                                .unwrap_or("unknown");
+                            let version = snapshot
+                                .server_info
+                                .as_ref()
+                                .and_then(|info| info.version.as_deref())
+                                .unwrap_or("n/a");
+                            println!(
+                                "Connected to MCP server '{name}' ({display_name}, v{version}, protocol {}).",
+                                snapshot.protocol_version
+                            );
+
+                            if let Some(instructions) = snapshot.instructions.as_ref() {
+                                let trimmed = instructions.trim();
+                                if !trimmed.is_empty() {
+                                    println!("[MCP:{name}] {trimmed}");
+                                }
+                            }
+                        }
                         Err(err) => {
                             eprintln!("Failed to connect to MCP server '{name}' on startup: {err}");
                         }
@@ -175,6 +200,7 @@ fn main() -> Result<()> {
             .get_mut(active_index)
             .expect("active chat session should exist");
         session.history.push(ChatMessage::user(trimmed.to_string()));
+        attempt_auto_tool_calls(session, trimmed, &mut mcp_manager, &client);
         let needs_title = session.title.is_none();
 
         const THINKING_LABEL: &str = "assistant (thinking...)> ";
@@ -285,13 +311,56 @@ fn handle_mcp_command(manager: &mut McpManager, args: &[&str]) {
                 } else {
                     "[idle]"
                 };
-                println!("  {marker} {}", status.name);
+                if status.running {
+                    if let Some(snapshot) = manager.session_snapshot(status.name) {
+                        let label = snapshot
+                            .server_info
+                            .as_ref()
+                            .map(|info| info.title.as_deref().unwrap_or(&info.name))
+                            .unwrap_or("unknown");
+                        let version = snapshot
+                            .server_info
+                            .as_ref()
+                            .and_then(|info| info.version.as_deref())
+                            .unwrap_or("n/a");
+                        println!(
+                            "  {marker} {} ({label}, v{version}, protocol {})",
+                            status.name, snapshot.protocol_version
+                        );
+                    } else {
+                        println!("  {marker} {}", status.name);
+                    }
+                } else {
+                    println!("  {marker} {}", status.name);
+                }
             }
         }
         Some("connect") => {
             if let Some(name) = args.get(1) {
                 match manager.connect(name) {
-                    Ok(()) => println!("Connected to MCP server '{name}'."),
+                    Ok(snapshot) => {
+                        let display_name = snapshot
+                            .server_info
+                            .as_ref()
+                            .map(|info| info.title.as_deref().unwrap_or(&info.name))
+                            .unwrap_or("unknown");
+                        let version = snapshot
+                            .server_info
+                            .as_ref()
+                            .and_then(|info| info.version.as_deref())
+                            .unwrap_or("n/a");
+                        println!(
+                            "Connected to MCP server '{name}' ({display_name}, v{version}, protocol {}).",
+                            snapshot.protocol_version
+                        );
+
+                        if let Some(instructions) = snapshot.instructions.as_ref() {
+                            let trimmed = instructions.trim();
+                            if !trimmed.is_empty() {
+                                println!("[MCP:{name}] {trimmed}");
+                            }
+                        }
+                    }
                     Err(err) => eprintln!("Failed to connect to '{name}': {err}"),
                 }
             } else {
@@ -308,13 +377,490 @@ fn handle_mcp_command(manager: &mut McpManager, args: &[&str]) {
                 println!("Usage: /mcp disconnect <server-name>");
             }
         }
+        Some("tools") => {
+            if let Some(name) = args.get(1) {
+                let cursor = args.get(2).copied();
+                match manager.list_tools(name, cursor) {
+                    Ok(list) => display_tools(name, list),
+                    Err(err) => eprintln!("Failed to list tools for '{name}': {err}"),
+                }
+            } else {
+                println!("Usage: /mcp tools <server-name> [cursor]");
+            }
+        }
+        Some("call") => {
+            if args.len() < 3 {
+                println!("Usage: /mcp call <server-name> <tool-name> [json-arguments]");
+                return;
+            }
+            let server = args[1];
+            let tool = args[2];
+            let json_args = if args.len() > 3 {
+                let joined = args[3..].join(" ");
+                if joined.trim().is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_str::<Value>(&joined) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            eprintln!("Failed to parse tool arguments as JSON: {err}");
+                            return;
+                        }
+                    }
+                }
+            } else {
+                json!({})
+            };
+
+            if !json_args.is_object() {
+                eprintln!("Tool arguments must be a JSON object.");
+                return;
+            }
+
+            match manager.call_tool(server, tool, json_args) {
+                Ok(result) => display_tool_result(server, tool, result),
+                Err(err) => eprintln!("Failed to call '{tool}' on '{server}': {err}"),
+            }
+        }
         Some("help") => {
-            println!("MCP commands: /mcp list | /mcp connect <name> | /mcp disconnect <name>");
+            println!(
+                "MCP commands: /mcp list | /mcp connect <name> | /mcp disconnect <name> | \
+ /mcp tools <name> [cursor] | /mcp call <name> <tool> [json-arguments]"
+            );
         }
         Some(other) => {
             println!("Unknown MCP subcommand '{other}'. Try /mcp help.");
         }
     }
+}
+
+fn display_tools(server: &str, list: ListToolsResult) {
+    if list.tools.is_empty() {
+        println!("No tools exposed by '{server}'.");
+    } else {
+        println!("Tools exposed by '{server}':");
+        for tool in list.tools {
+            let title = tool.title.as_deref().unwrap_or_else(|| tool.name.as_str());
+            if let Some(description) = tool.description.as_deref() {
+                println!("  - {} ({title})", tool.name);
+                println!("      {description}");
+            } else {
+                println!("  - {} ({title})", tool.name);
+            }
+
+            if let Some(summary) = schema_param_summary(&tool.input_schema) {
+                println!("      {summary}");
+            }
+            if !tool.output_schema.is_null() {
+                println!("      returns schema available");
+            }
+        }
+    }
+
+    if let Some(cursor) = list.next_cursor {
+        println!("Next cursor: {cursor}");
+    }
+}
+
+fn display_tool_result(server: &str, tool: &str, result: ToolCallResult) {
+    let (lines, flagged_error) = summarize_tool_result(&result);
+    if flagged_error {
+        println!("[MCP:{server}] Tool '{tool}' reported an error flag.");
+    }
+
+    if lines.len() == 1 && lines[0] == "(no content)" {
+        println!("[MCP:{server}] Tool '{tool}' returned no content.");
+        return;
+    }
+
+    println!("[MCP:{server}] Tool '{tool}' returned:");
+    for line in &lines {
+        println!("  - {}", line);
+    }
+}
+
+fn format_tool_content(value: &Value) -> String {
+    match value.get("type").and_then(Value::as_str) {
+        Some("text") => value
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "(empty text)".to_string()),
+        Some(_) => value.to_string(),
+        None => value.to_string(),
+    }
+}
+
+fn summarize_tool_result(result: &ToolCallResult) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    if result.content.is_empty() {
+        lines.push("(no content)".to_string());
+    } else {
+        for item in &result.content {
+            let text = format_tool_content(item);
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        }
+        if lines.is_empty() {
+            lines.push("(no content)".to_string());
+        }
+    }
+    (lines, result.is_error)
+}
+
+fn attempt_auto_tool_calls(
+    session: &mut ChatSession,
+    input: &str,
+    mcp_manager: &mut McpManager,
+    client: &ChatClient,
+) -> bool {
+    let (tool_catalog, tool_map) = match build_tool_catalog(mcp_manager) {
+        Ok(result) => result,
+        Err(err) => {
+            eprintln!("[MCP] Failed to build tool catalog: {err}");
+            return false;
+        }
+    };
+
+    if tool_catalog.is_empty() {
+        return false;
+    }
+
+    let summary = format_tool_catalog(&tool_catalog, 12, 1500);
+    let decision = match request_tool_decision(client, &summary, input) {
+        Ok(decision) => decision,
+        Err(err) => {
+            eprintln!("[MCP] Tool decision failed: {err}");
+            return false;
+        }
+    };
+
+    if !decision.invoke {
+        return false;
+    }
+
+    let server = match decision.server.as_deref() {
+        Some(name) => name,
+        None => return false,
+    };
+    let tool = match decision.tool.as_deref() {
+        Some(name) => name,
+        None => return false,
+    };
+
+    let arguments = match decision.arguments {
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            eprintln!("[MCP:{server}] Tool '{tool}' decision has non-object arguments: {other}");
+            return false;
+        }
+        None => Map::new(),
+    };
+
+    if let Err(err) = ensure_server_connected(mcp_manager, server) {
+        eprintln!("[MCP:{server}] Failed to ensure connection: {err}");
+        return false;
+    }
+
+    let tools_for_server = match tool_map.get(server) {
+        Some(map) => map,
+        None => return false,
+    };
+    let tool_definition = match tools_for_server.get(tool) {
+        Some(definition) => definition,
+        None => {
+            eprintln!("[MCP:{server}] Tool '{tool}' not found in catalog.");
+            return false;
+        }
+    };
+
+    if let Err(err) = validate_arguments(tool_definition, &arguments) {
+        eprintln!("[MCP:{server}] Tool '{tool}' arguments rejected: {err}");
+        return false;
+    }
+
+    match mcp_manager.call_tool(server, tool, Value::Object(arguments.clone())) {
+        Ok(result) => {
+            let (lines, flagged_error) = summarize_tool_result(&result);
+            println!("[MCP:{server}] Tool '{tool}' auto-invoked via LLM-driven decision.");
+            for line in &lines {
+                println!("  - {}", line);
+            }
+            if flagged_error {
+                println!("  (tool flagged error)");
+            }
+
+            let mut content = format!("[MCP auto] {}::{}\n{}", server, tool, lines.join("\n"));
+            if flagged_error {
+                content.push_str("\n(tool flagged error)");
+            }
+            session.history.push(ChatMessage {
+                role: "assistant".to_string(),
+                content,
+            });
+            true
+        }
+        Err(err) => {
+            eprintln!("[MCP:{server}] Failed to call '{tool}': {err}");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ToolSummary {
+    server: String,
+    display_name: String,
+    tool_name: String,
+    required: Vec<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolDecision {
+    invoke: bool,
+    #[serde(default)]
+    server: Option<String>,
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+fn build_tool_catalog(
+    mcp_manager: &mut McpManager,
+) -> Result<(
+    Vec<ToolSummary>,
+    HashMap<String, HashMap<String, ToolDefinition>>,
+)> {
+    let mut summaries = Vec::new();
+    let mut tool_map: HashMap<String, HashMap<String, ToolDefinition>> = HashMap::new();
+
+    let servers: Vec<String> = mcp_manager
+        .list_status()
+        .into_iter()
+        .map(|status| status.name.to_string())
+        .collect();
+
+    for server_name in servers {
+        if ensure_server_connected(mcp_manager, &server_name).is_err() {
+            continue;
+        }
+
+        let display_name = mcp_manager
+            .session_snapshot(&server_name)
+            .and_then(|snapshot| {
+                snapshot
+                    .server_info
+                    .map(|info| info.title.unwrap_or(info.name))
+            })
+            .unwrap_or_else(|| server_name.clone());
+
+        let tools = match collect_all_tools(mcp_manager, &server_name) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("[MCP:{server_name}] Failed to enumerate tools for catalog: {err}");
+                continue;
+            }
+        };
+
+        let entry = tool_map
+            .entry(server_name.clone())
+            .or_insert_with(HashMap::new);
+
+        for tool in tools {
+            entry.insert(tool.name.clone(), tool.clone());
+            summaries.push(ToolSummary {
+                server: server_name.clone(),
+                display_name: display_name.clone(),
+                tool_name: tool.name.clone(),
+                required: extract_required_fields(&tool.input_schema),
+                description: tool.description.clone(),
+            });
+        }
+    }
+
+    Ok((summaries, tool_map))
+}
+
+fn format_tool_catalog(entries: &[ToolSummary], max_entries: usize, max_chars: usize) -> String {
+    if entries.is_empty() {
+        return "(no tools available)".to_string();
+    }
+
+    let mut out = String::new();
+    for entry in entries.iter().take(max_entries) {
+        let required = if entry.required.is_empty() {
+            "(none)".to_string()
+        } else {
+            entry.required.join(", ")
+        };
+        let description = entry
+            .description
+            .as_deref()
+            .map(|desc| truncate_text(desc, 120))
+            .unwrap_or_else(|| "n/a".to_string());
+        let line = format!(
+            "- server: {} (display: {}) | tool: {} | required: {} | desc: {}",
+            entry.server, entry.display_name, entry.tool_name, required, description
+        );
+        if !out.is_empty() && out.len() + line.len() + 1 > max_chars {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    if out.is_empty() {
+        "(tool list omitted)".to_string()
+    } else {
+        out
+    }
+}
+
+fn request_tool_decision(
+    client: &ChatClient,
+    summary: &str,
+    user_input: &str,
+) -> Result<ToolDecision> {
+    static SYSTEM_PROMPT: &str = r#"
+You decide whether to invoke an MCP tool. Respond with a single JSON object only.
+Schema:
+{
+  "invoke": boolean,
+  "server": string | null,
+  "tool": string | null,
+  "arguments": object | null
+}
+Set invoke=false when no tool should run. For invoke=true, provide server/tool names exactly as given and include the arguments object with values copied from the user input. Do not fabricate data you cannot find. Do not add commentary.
+"#;
+
+    let user_prompt = format!(
+        "Available MCP tools (trimmed):\n{}\n\nUser request:\n{}",
+        summary, user_input
+    );
+
+    let response = client.chat_completion(&[
+        ChatMessage::system(SYSTEM_PROMPT.to_string()),
+        ChatMessage::user(user_prompt),
+    ])?;
+
+    let payload = extract_json_payload(&response.content);
+    let decision: ToolDecision =
+        serde_json::from_str(&payload).context("failed to parse tool decision JSON")?;
+    Ok(decision)
+}
+
+fn ensure_server_connected(mcp_manager: &mut McpManager, server: &str) -> Result<()> {
+    if mcp_manager.session_snapshot(server).is_some() {
+        return Ok(());
+    }
+    match mcp_manager.connect(server) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if err.to_string().contains("already connected") {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn validate_arguments(tool: &ToolDefinition, arguments: &Map<String, Value>) -> Result<()> {
+    let required = extract_required_fields(&tool.input_schema);
+    for key in required {
+        if !arguments.contains_key(&key) {
+            return Err(anyhow!("missing required argument '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_required_fields(schema: &Value) -> Vec<String> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn truncate_text(text: &str, max_len: usize) -> String {
+    if text.len() <= max_len {
+        text.to_string()
+    } else {
+        let mut truncated = text[..max_len].to_string();
+        truncated.push_str("...");
+        truncated
+    }
+}
+
+fn extract_json_payload(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.starts_with("```") {
+        let mut lines = trimmed.lines();
+        let _ = lines.next();
+        let collected: Vec<&str> = lines.collect();
+        if let Some(pos) = collected.iter().rposition(|line| line.trim() == "```") {
+            collected[..pos].join("\n").trim().to_string()
+        } else {
+            trimmed.trim_matches('`').to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+fn collect_all_tools(mcp_manager: &McpManager, server: &str) -> Result<Vec<ToolDefinition>> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let list = mcp_manager.list_tools(server, cursor.as_deref())?;
+        tools.extend(list.tools.into_iter());
+        if let Some(next) = list.next_cursor {
+            cursor = Some(next);
+        } else {
+            break;
+        }
+    }
+    Ok(tools)
+}
+
+fn schema_param_summary(schema: &Value) -> Option<String> {
+    let properties = schema.get("properties")?.as_object()?;
+    if properties.is_empty() {
+        return Some("params: (none)".to_string());
+    }
+
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let mut labels = Vec::new();
+    for key in properties.keys() {
+        if required.iter().any(|req| req == key) {
+            labels.push(format!("{key}*"));
+        } else {
+            labels.push(key.clone());
+        }
+    }
+
+    Some(format!("params: {}", labels.join(", ")))
 }
 
 fn truncate_for_label(text: &str, max_chars: usize) -> String {
@@ -436,6 +982,7 @@ fn sanitize_title(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn user_msg(content: &str) -> ChatMessage {
         ChatMessage::user(content.to_string())
@@ -496,5 +1043,63 @@ mod tests {
     fn capitalize_first_handles_non_ascii() {
         assert_eq!(capitalize_first("éclair"), "Éclair");
         assert_eq!(capitalize_first(""), "");
+    }
+
+    #[test]
+    fn extract_json_payload_handles_fence() {
+        let input = "```json\n{\"invoke\":false}\n```";
+        assert_eq!(extract_json_payload(input), "{\"invoke\":false}");
+    }
+
+    #[test]
+    fn format_tool_catalog_caps_entries_and_length() {
+        let entries = (0..3)
+            .map(|i| ToolSummary {
+                server: format!("srv{i}"),
+                display_name: format!("Server {i}"),
+                tool_name: format!("tool{i}"),
+                required: vec!["url".to_string()],
+                description: Some("Lorem ipsum dolor sit amet".to_string()),
+            })
+            .collect::<Vec<_>>();
+
+        let rendered = format_tool_catalog(&entries, 2, 120);
+        assert!(rendered.lines().count() <= 2);
+        assert!(rendered.len() <= 120);
+    }
+
+    #[test]
+    fn summarize_tool_result_extracts_text() {
+        let result = ToolCallResult {
+            content: vec![json!({"type": "text", "text": "  result  "})],
+            is_error: true,
+        };
+        let (lines, flagged) = summarize_tool_result(&result);
+        assert_eq!(lines, vec!["result".to_string()]);
+        assert!(flagged);
+    }
+
+    #[test]
+    fn validate_arguments_detects_missing_required() {
+        let tool = ToolDefinition {
+            name: "sample".to_string(),
+            title: None,
+            description: None,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "file_key": { "type": "string" }
+                },
+                "required": ["file_key"]
+            }),
+            output_schema: json!({}),
+        };
+
+        let mut good_args = Map::new();
+        good_args.insert("file_key".to_string(), Value::String("abc123".to_string()));
+        assert!(validate_arguments(&tool, &good_args).is_ok());
+
+        let bad_args = Map::new();
+        assert!(validate_arguments(&tool, &bad_args).is_err());
     }
 }
