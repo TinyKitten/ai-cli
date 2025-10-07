@@ -19,3 +19,25 @@ OPENAI_API_KEY=sk-your-key-here cargo run
 Once the program starts, type messages at the `you>` prompt. Use `/exit` or `/quit` to end the session. The CLI streams each assistant reply token-by-token and keeps the dialogue context until you close the program.
 
 If the API returns an error, the message you just entered is discarded so you can retry after adjusting configuration.
+
+## Chat Commands
+- `/new` — start a fresh conversation with a new short ID.
+- `/chats` — list existing conversations and switch between them.
+- `/mcp` — manage remote MCP servers (list/connect/disconnect).
+- `/help` — print the command summary shown above.
+
+## Remote MCP Support
+If you have remote MCP servers available, define them in `~/.tkai/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp", "--api-key", "YOUR_API_KEY"]
+    }
+  }
+}
+```
+
+The CLI reads this file at startup. Missing or malformed configuration disables MCP features and prints a notice. While running, use `/mcp list`, `/mcp connect <name>`, and `/mcp disconnect <name>` to control servers.

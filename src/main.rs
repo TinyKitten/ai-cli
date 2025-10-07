@@ -1,8 +1,10 @@
+mod mcp;
 mod openai;
 
 use std::env;
 use std::io::{self, Write};
 
+use crate::mcp::{McpManager, McpNotice};
 use crate::openai::{ChatClient, ChatMessage};
 use anyhow::{Context, Result};
 use dialoguer::Select;
@@ -59,12 +61,37 @@ fn main() -> Result<()> {
     let system_prompt_ref = (!system_prompt.trim().is_empty()).then(|| system_prompt.as_str());
 
     let client = ChatClient::new(api_key, model, base_url)?;
+    let (mut mcp_manager, mcp_notice) = McpManager::load_default();
 
     let mut sessions = Vec::new();
     let mut active_index = start_new_session(&mut sessions, system_prompt_ref);
 
     println!("Interactive OpenAI chat. Type /exit or /quit to stop.\n");
-    println!("Commands: /new (start chat) /chats (switch) /exit (quit)\n");
+    println!("Commands: /new (start chat) /chats (switch) /mcp (manage MCP) /exit (quit)\n");
+    if let Some(notice) = mcp_notice {
+        match notice {
+            McpNotice::MissingConfig(path) => {
+                println!(
+                    "MCP configuration not found at {}. MCP features are disabled.",
+                    path.display()
+                );
+            }
+            McpNotice::ParseError(path, err) => {
+                println!(
+                    "Failed to parse MCP configuration at {}: {}. MCP features are disabled until fixed.",
+                    path.display(),
+                    err
+                );
+            }
+            McpNotice::IoError(path, err) => {
+                println!(
+                    "Failed to load MCP configuration at {}: {}. MCP features are disabled.",
+                    path.display(),
+                    err
+                );
+            }
+        }
+    }
 
     let mut input = String::new();
     loop {
@@ -90,7 +117,9 @@ fn main() -> Result<()> {
         }
 
         if trimmed.starts_with('/') {
-            match trimmed {
+            let mut parts = trimmed.split_whitespace();
+            let command = parts.next().unwrap_or("");
+            match command {
                 "/exit" | "/quit" => {
                     println!("Goodbye.");
                     break;
@@ -118,8 +147,12 @@ fn main() -> Result<()> {
                         eprintln!("Failed to select chat: {err}");
                     }
                 },
+                "/mcp" => {
+                    let args: Vec<&str> = parts.collect();
+                    handle_mcp_command(&mut mcp_manager, &args);
+                }
                 "/help" => {
-                    println!("Available commands: /new, /chats, /exit");
+                    println!("Available commands: /new, /chats, /mcp, /exit");
                 }
                 other => {
                     println!("Unknown command '{other}'. Try /help.");
@@ -220,6 +253,58 @@ fn select_chat(sessions: &[ChatSession], active_index: usize) -> Result<Option<C
             Some(_) => None,
             None => None,
         })
+}
+
+fn handle_mcp_command(manager: &mut McpManager, args: &[&str]) {
+    if !manager.is_configured() {
+        println!("No MCP configuration loaded. Configure ~/.tkai/mcp.json to enable MCP features.");
+        return;
+    }
+
+    match args.first().copied() {
+        Some("list") | None => {
+            let statuses = manager.list_status();
+            if statuses.is_empty() {
+                println!("No MCP servers defined in configuration.");
+                return;
+            }
+            println!("Configured MCP servers:");
+            for status in statuses {
+                let marker = if status.running {
+                    "[connected]"
+                } else {
+                    "[idle]"
+                };
+                println!("  {marker} {}", status.name);
+            }
+        }
+        Some("connect") => {
+            if let Some(name) = args.get(1) {
+                match manager.connect(name) {
+                    Ok(()) => println!("Connected to MCP server '{name}'."),
+                    Err(err) => eprintln!("Failed to connect to '{name}': {err}"),
+                }
+            } else {
+                println!("Usage: /mcp connect <server-name>");
+            }
+        }
+        Some("disconnect") => {
+            if let Some(name) = args.get(1) {
+                match manager.disconnect(name) {
+                    Ok(()) => println!("Disconnected MCP server '{name}'."),
+                    Err(err) => eprintln!("Failed to disconnect '{name}': {err}"),
+                }
+            } else {
+                println!("Usage: /mcp disconnect <server-name>");
+            }
+        }
+        Some("help") => {
+            println!("MCP commands: /mcp list | /mcp connect <name> | /mcp disconnect <name>");
+        }
+        Some(other) => {
+            println!("Unknown MCP subcommand '{other}'. Try /mcp help.");
+        }
+    }
 }
 
 fn truncate_for_label(text: &str, max_chars: usize) -> String {
