@@ -207,19 +207,31 @@ where
             if buffer.is_empty() {
                 continue;
             }
-            let mut stdout = io::stdout();
-            let _ = stdout.write_all(b"\n");
-            let _ = stdout.write_all(buffer.as_bytes());
-            let _ = stdout.flush();
+            if let Err(err) = forward_line_to_stdout(&buffer) {
+                eprintln!("Failed to forward MCP output: {err}");
+                break;
+            }
             buffer.clear();
         }
     })
+}
+
+fn forward_line_to_stdout(line: &str) -> io::Result<()> {
+    let mut stdout = io::stdout();
+    write_line_with_leading_newline(&mut stdout, line)
+}
+
+fn write_line_with_leading_newline(writer: &mut dyn Write, line: &str) -> io::Result<()> {
+    writer.write_all(b"\n")?;
+    writer.write_all(line.as_bytes())?;
+    writer.flush()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::io::Write;
 
     #[test]
     fn parse_config_with_args() {
@@ -256,5 +268,41 @@ mod tests {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].name, "alpha");
         assert!(!statuses[0].running);
+    }
+
+    #[test]
+    fn write_line_with_leading_newline_prepends_newline() {
+        let mut buffer = Vec::new();
+        write_line_with_leading_newline(&mut buffer, "line1\n").expect("write");
+        assert_eq!(buffer, b"\nline1\n");
+    }
+
+    #[test]
+    fn write_line_with_leading_newline_flushes_writer() {
+        struct CountingWriter {
+            inner: Vec<u8>,
+            flushed: bool,
+        }
+
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.inner.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed = true;
+                Ok(())
+            }
+        }
+
+        let mut writer = CountingWriter {
+            inner: Vec::new(),
+            flushed: false,
+        };
+
+        write_line_with_leading_newline(&mut writer, "content").expect("write");
+        assert_eq!(writer.inner, b"\ncontent");
+        assert!(writer.flushed);
     }
 }
